@@ -280,10 +280,10 @@ jobs:
         if: inputs.release_tag != ''
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          GITHUB_REPOSITORY: freshorama/admin-client
-          GITHUB_REF_NAME: ${{ inputs.release_tag }}
+          ATTACH_REPO: freshorama/admin-client
+          ATTACH_REF: ${{ inputs.release_tag }}
         run: |
-          VER="${GITHUB_REF_NAME#v}"
+          VER="${ATTACH_REF#v}"
           tar -czf "freshorama-admin_${VER}-web.tar.gz" -C dist .
           sh .github/scripts/release-attach.sh "freshorama-admin_${VER}-web.tar.gz"
 
@@ -325,12 +325,12 @@ jobs:
         if: inputs.release_tag != ''
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          GITHUB_REPOSITORY: freshorama/admin-client
-          GITHUB_REF_NAME: ${{ inputs.release_tag }}
+          ATTACH_REPO: freshorama/admin-client
+          ATTACH_REF: ${{ inputs.release_tag }}
         shell: bash
         run: |
           set -euo pipefail
-          VER="${GITHUB_REF_NAME#v}"
+          VER="${ATTACH_REF#v}"
           EXE=$(ls src-tauri/target/release/bundle/nsis/*.exe | head -n 1)
           NAME="freshorama-admin_${VER}_x64-setup.exe"
           sh .github/scripts/release-attach.sh "$EXE" "$NAME"
@@ -376,7 +376,7 @@ jobs:
           cache-dependency-path: package-lock.json
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
-          targets: aarch64-linux-android,armv7-linux-androideabi
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
@@ -460,23 +460,30 @@ jobs:
               tools:keep="@mipmap/*,@drawable/*,@xml/*,@layout/*,@string/*" />
           XMLEOF
 
-          python3 - src-tauri/gen/android/app/build.gradle.kts <<'PYEOF'
+          python3 - src-tauri/gen/android/app/build.gradle.kts src-tauri/gen/android/gradle.properties <<'PYEOF'
           import pathlib, re, sys
           p = pathlib.Path(sys.argv[1])
           src = p.read_text()
+          # AGP 9+ / Tauri 2 release build enables resource optimization which strips/mangles mipmap-xxxhdpi launcher icons.
+          src = re.sub(r'optimization\s*\{[^}]*\}', 'optimization { enable = false }', src, flags=re.S)
+          src = src.replace("isShrinkResources = true", "isShrinkResources = false")
+          src = src.replace("isMinifyEnabled = true", "isMinifyEnabled = false")
           if "isShrinkResources = false" not in src:
-              if "isShrinkResources = true" in src:
-                  src = src.replace("isShrinkResources = true", "isShrinkResources = false")
-              else:
-                  m = re.search(r'(getByName\("release"\)\s*\{|release\s*\{)', src)
-                  if m:
-                      idx = m.end()
-                      src = src[:idx] + "\n            isShrinkResources = false" + src[idx:]
-              p.write_text(src)
-          print(f"isShrinkResources=false ok: {p}")
+              m = re.search(r'(getByName\("release"\)\s*\{|release\s*\{)', src)
+              if m:
+                  idx = m.end()
+                  src = src[:idx] + "\n            isMinifyEnabled = false\n            isShrinkResources = false" + src[idx:]
+          p.write_text(src)
+          gp = pathlib.Path(sys.argv[2])
+          gtxt = gp.read_text() if gp.exists() else ""
+          for prop in ("android.enableResourceOptimizations=false", "android.r8.optimizedResourceShrinking=false"):
+              if prop not in gtxt:
+                  gtxt = gtxt.rstrip() + "\n" + prop + "\n"
+          gp.write_text(gtxt)
+          print(f"AGP release icon preservation patch ok: {p} + {gp}")
           PYEOF
 
-          npx tauri android build --apk --split-per-abi --target aarch64 --target armv7
+          npx tauri android build --apk --split-per-abi --target aarch64 --target armv7 --target x86_64
 
           BT=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)
           APKSIGNER="$BT/apksigner"
@@ -498,13 +505,11 @@ jobs:
             local abi="$1"
             local suffix="$2"
             local matched=""
-            local other_abi
-            if [ "$abi" = "arm64-v8a" ]; then other_abi="armeabi-v7a"; else other_abi="arm64-v8a"; fi
             for cand in $RELEASE_APKS; do
-              local has_target has_other
+              local has_target other_count
               has_target=$(unzip -l "$cand" | grep -c "lib/$abi/" || true)
-              has_other=$(unzip -l "$cand" | grep -c "lib/$other_abi/" || true)
-              if [ "$has_target" -gt 0 ] && [ "$has_other" -eq 0 ]; then
+              other_count=$(unzip -l "$cand" | grep -E "lib/(arm64-v8a|armeabi-v7a|x86_64)/" | grep -cv "lib/$abi/" || true)
+              if [ "$has_target" -gt 0 ] && [ "$other_count" -eq 0 ]; then
                 matched="$cand"
                 break
               fi
@@ -528,12 +533,14 @@ jobs:
               exit 1
             fi
             echo "$abi APK size: $(stat -c%s "$out_path") bytes"
+            unzip -l "$out_path" | grep -E "mipmap|ic_launcher" | head -n 30 || true
             python3 .github/scripts/apk_ink_check.py "$out_path" "$EXPECT_VER" --abi "$abi" --max-bytes 52428800
             (cd out-apks && sha256sum "$out_name" > "$out_name.sha256")
           }
 
           sign_verify_abi "arm64-v8a" "arm64"
           sign_verify_abi "armeabi-v7a" "armv7"
+          sign_verify_abi "x86_64" "x86_64"
       - name: Enable KVM group perms for optional emulator launch smoke
         continue-on-error: true
         run: |
@@ -552,7 +559,7 @@ jobs:
           emulator-boot-timeout: 420
           script: |
             set -uo pipefail
-            APK=$(ls out-apks/*-android-arm64.apk | head -n 1)
+            APK=$(ls out-apks/*-android-x86_64.apk | head -n 1)
             ABILIST=$(adb shell getprop ro.product.cpu.abilist | tr -d '\r')
             echo "emulator abilist: $ABILIST"
             PKG=$(sed -nE 's/.*applicationId\s+"([^"]+)".*/\1/p' src-tauri/gen/android/app/build.gradle.kts | head -n1)
@@ -574,8 +581,8 @@ jobs:
         if: inputs.release_tag != ''
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          GITHUB_REPOSITORY: freshorama/admin-client
-          GITHUB_REF_NAME: ${{ inputs.release_tag }}
+          ATTACH_REPO: freshorama/admin-client
+          ATTACH_REF: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
           for f in out-apks/*.apk out-apks/*.apk.sha256; do
@@ -644,10 +651,10 @@ jobs:
         if: inputs.release_tag != ''
         env:
           GH_TOKEN: ${{ steps.app-token-client.outputs.token }}
-          GITHUB_REPOSITORY: freshorama/admin-client
-          GITHUB_REF_NAME: ${{ inputs.release_tag }}
+          ATTACH_REPO: freshorama/admin-client
+          ATTACH_REF: ${{ inputs.release_tag }}
         run: |
-          VER="${GITHUB_REF_NAME#v}"
+          VER="${ATTACH_REF#v}"
           sh client/.github/scripts/release-attach.sh "$GITHUB_WORKSPACE/freshorama-admin-cli.py" "freshorama-admin_${VER}-linux-cli.py"
 
   # ------------------------------------------------------------------ mcp ---
@@ -710,10 +717,10 @@ jobs:
         if: inputs.release_tag != ''
         env:
           GH_TOKEN: ${{ steps.app-token-client.outputs.token }}
-          GITHUB_REPOSITORY: freshorama/admin-client
-          GITHUB_REF_NAME: ${{ inputs.release_tag }}
+          ATTACH_REPO: freshorama/admin-client
+          ATTACH_REF: ${{ inputs.release_tag }}
         run: |
-          VER="${GITHUB_REF_NAME#v}"
+          VER="${ATTACH_REF#v}"
           sh client/.github/scripts/release-attach.sh "$GITHUB_WORKSPACE/freshorama-admin-mcp.py" "freshorama-admin_${VER}-mcp-server.py"
 
   # ---------------------------------------------------------------- emacs ---
@@ -776,10 +783,10 @@ jobs:
         if: inputs.release_tag != ''
         env:
           GH_TOKEN: ${{ steps.app-token-client.outputs.token }}
-          GITHUB_REPOSITORY: freshorama/admin-client
-          GITHUB_REF_NAME: ${{ inputs.release_tag }}
+          ATTACH_REPO: freshorama/admin-client
+          ATTACH_REF: ${{ inputs.release_tag }}
         run: |
-          VER="${GITHUB_REF_NAME#v}"
+          VER="${ATTACH_REF#v}"
           sh client/.github/scripts/release-attach.sh "$GITHUB_WORKSPACE/freshorama-admin.el" "freshorama-admin_${VER}-emacs-admin.el"
 
   # ----------------------------------------------------------------- sums ---
@@ -805,9 +812,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir assets && cd assets
-          gh release download "$REL" -R "$GITHUB_REPOSITORY" --clobber
+          gh release download "$REL" -R "freshorama/admin-client" --clobber
           rm -f SHA256SUMS.txt
           test "$(ls | wc -l)" -gt 0
           sha256sum --binary * > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          gh release upload "$REL" SHA256SUMS.txt -R "$GITHUB_REPOSITORY" --clobber
+          gh release upload "$REL" SHA256SUMS.txt -R "freshorama/admin-client" --clobber
