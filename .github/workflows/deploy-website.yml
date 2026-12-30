@@ -4,12 +4,12 @@
 #   what=server  the backend on Railway. ai/main only: there is one live backend.
 #   what=edge-secret  one fresh EDGE_SHARED_SECRET on the main Worker and on Railway, so
 #                the backend can tell visitors apart. Once per Cloudflare account, after
-#                its first site deploy. Railway uses it from the next server deploy.
+#                its first site deploy. Also points password emails at SITE_URL. Railway uses it from the next server deploy.
 #   what=check   only says which secrets are missing and whether the keys work.
 # This repository is public, so its logs are too: build output stays in a file and
 # only the outcome is printed. Run the same command on the private repo to debug.
 # Repo secrets: FRESHORAMA_APP_ID, FRESHORAMA_APP_PRIVATE_KEY, CLOUDFLARE_API_TOKEN,
-# CLOUDFLARE_ACCOUNT_ID (site, edge-secret), RAILWAY_TOKEN (server, edge-secret; a project token).
+# RAILWAY_TOKEN (server, edge-secret; a project token).
 # Repo variable: SITE_URL, the main site's address without a slash at the end.
 name: deploy-website
 
@@ -28,6 +28,9 @@ on:
 
 permissions: {}
 
+env:
+  CF_ACCOUNT_ID: 4e883f665ab625e41b6659d87f270191  # the shop's own account; an ID, not a key
+
 concurrency:
   group: deploy-website-${{ inputs.what }}-${{ inputs.ref }}
   cancel-in-progress: false
@@ -42,7 +45,6 @@ jobs:
           REF: ${{ inputs.ref }}
           WHAT: ${{ inputs.what }}
           CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           RAILWAY: ${{ secrets.RAILWAY_TOKEN }}
           APP: ${{ secrets.FRESHORAMA_APP_PRIVATE_KEY }}
         run: |
@@ -52,7 +54,6 @@ jobs:
             [ "$REF" = ai/main ] || { echo "::error::only ai/main may reach the live backend"; exit 1; }
           else
             [ -n "$CF_TOKEN" ] || missing="$missing CLOUDFLARE_API_TOKEN"
-            [ -n "$CF_ACCOUNT" ] || missing="$missing CLOUDFLARE_ACCOUNT_ID"
           fi
           [ "$WHAT" = site ] || [ -n "$RAILWAY" ] || missing="$missing RAILWAY_TOKEN"
           [ -z "$missing" ] || { echo "::error::missing repo secrets:$missing"; exit 1; }
@@ -60,7 +61,7 @@ jobs:
         if: inputs.what == 'check'
         env:
           CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_ACCOUNT: ${{ env.CF_ACCOUNT_ID }}
           RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
         run: |
           ok=$(curl -s -H "Authorization: Bearer $CF_TOKEN" "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT/workers/scripts" | jq -r .success)
@@ -95,13 +96,13 @@ jobs:
       - name: Keep the live version's bundles beside the new ones
         if: inputs.what == 'site' && inputs.ref == 'ai/main'
         env:
-          SITE_URL: ${{ vars.SITE_URL || 'https://freshorama-dev.khalidrafi.tech' }}
+          SITE_URL: ${{ vars.SITE_URL || 'https://freshorama.freshoramabd.workers.dev' }}
         run: node scripts/keep-previous-assets.mjs "$SITE_URL" dist > /dev/null
       - name: Deploy the shop Worker
         if: inputs.what == 'site'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ env.CF_ACCOUNT_ID }}
           REF: ${{ inputs.ref }}
         run: |
           config=wrangler.jsonc
@@ -131,14 +132,15 @@ jobs:
         if: inputs.what == 'edge-secret'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ env.CF_ACCOUNT_ID }}
           RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+          SITE_URL: ${{ vars.SITE_URL || 'https://freshorama.freshoramabd.workers.dev' }}
         run: |
           SECRET="$(openssl rand -hex 32)"
           echo "::add-mask::$SECRET"
           npm install -g @railway/cli@5.90.8 >/dev/null 2>&1
           printf '%s' "$SECRET" | npx --yes wrangler@4.176.0 secret put EDGE_SHARED_SECRET --config wrangler.jsonc > /dev/null 2>&1 \
             || { echo "::error::Cloudflare refused the secret (is the main site deployed there yet?)"; exit 1; }
-          railway variables --service freshorama --skip-deploys --set "EDGE_SHARED_SECRET=$SECRET" > /dev/null 2>&1 \
+          railway variables --service freshorama --skip-deploys --set "EDGE_SHARED_SECRET=$SECRET" --set "PUBLIC_SITE_URL=$SITE_URL" > /dev/null 2>&1 \
             || { echo "::error::Railway refused the secret; the Worker already has the new one, so run this again"; exit 1; }
           echo "set on both; deploy the server next"
