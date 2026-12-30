@@ -2,10 +2,14 @@
 #   what=site    the shop frontend. ref ai/main goes to the main site, any other
 #                branch to the separate Worker freshorama-preview.
 #   what=server  the backend on Railway. ai/main only: there is one live backend.
+#   what=edge-secret  one fresh EDGE_SHARED_SECRET on the main Worker and on Railway, so
+#                the backend can tell visitors apart. Once per Cloudflare account, after
+#                its first site deploy. Railway uses it from the next server deploy.
 # This repository is public, so its logs are too: build output stays in a file and
 # only the outcome is printed. Run the same command on the private repo to debug.
 # Repo secrets: FRESHORAMA_APP_ID, FRESHORAMA_APP_PRIVATE_KEY, CLOUDFLARE_API_TOKEN,
-# CLOUDFLARE_ACCOUNT_ID (site), RAILWAY_TOKEN (server, a project token).
+# CLOUDFLARE_ACCOUNT_ID (site, edge-secret), RAILWAY_TOKEN (server, edge-secret; a project token).
+# Repo variable: SITE_URL, the main site's address without a slash at the end.
 name: deploy-website
 
 on:
@@ -19,7 +23,7 @@ on:
         description: "What to deploy"
         required: true
         type: choice
-        options: [site, server]
+        options: [site, server, edge-secret]
 
 permissions: {}
 
@@ -45,11 +49,11 @@ jobs:
           [ -n "$APP" ] || missing="$missing FRESHORAMA_APP_PRIVATE_KEY"
           if [ "$WHAT" = server ]; then
             [ "$REF" = ai/main ] || { echo "::error::only ai/main may reach the live backend"; exit 1; }
-            [ -n "$RAILWAY" ] || missing="$missing RAILWAY_TOKEN"
           else
             [ -n "$CF_TOKEN" ] || missing="$missing CLOUDFLARE_API_TOKEN"
             [ -n "$CF_ACCOUNT" ] || missing="$missing CLOUDFLARE_ACCOUNT_ID"
           fi
+          [ "$WHAT" = site ] || [ -n "$RAILWAY" ] || missing="$missing RAILWAY_TOKEN"
           [ -z "$missing" ] || { echo "::error::missing repo secrets:$missing"; exit 1; }
       - name: Mint App token for website
         id: app-token
@@ -77,7 +81,9 @@ jobs:
             || { echo "::error::the shop did not build"; exit 1; }
       - name: Keep the live version's bundles beside the new ones
         if: inputs.what == 'site' && inputs.ref == 'ai/main'
-        run: node scripts/keep-previous-assets.mjs https://freshorama-dev.khalidrafi.tech dist > /dev/null
+        env:
+          SITE_URL: ${{ vars.SITE_URL || 'https://freshorama-dev.khalidrafi.tech' }}
+        run: node scripts/keep-previous-assets.mjs "$SITE_URL" dist > /dev/null
       - name: Deploy the shop Worker
         if: inputs.what == 'site'
         env:
@@ -107,3 +113,19 @@ jobs:
             sleep 10
           done
           echo "::warning::/health/ did not answer 200 within 5 minutes"
+
+      - name: Set one fresh edge secret on both sides
+        if: inputs.what == 'edge-secret'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+        run: |
+          SECRET="$(openssl rand -hex 32)"
+          echo "::add-mask::$SECRET"
+          npm install -g @railway/cli@5.90.8 >/dev/null 2>&1
+          printf '%s' "$SECRET" | npx --yes wrangler@4.176.0 secret put EDGE_SHARED_SECRET --config wrangler.jsonc > /dev/null 2>&1 \
+            || { echo "::error::Cloudflare refused the secret (is the main site deployed there yet?)"; exit 1; }
+          railway variables --service freshorama --skip-deploys --set "EDGE_SHARED_SECRET=$SECRET" > /dev/null 2>&1 \
+            || { echo "::error::Railway refused the secret; the Worker already has the new one, so run this again"; exit 1; }
+          echo "set on both; deploy the server next"
