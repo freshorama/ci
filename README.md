@@ -10,3 +10,4 @@ Dedicated public GitHub Actions runner repository for Freshorama private reposit
 
 ## Workflows
 - `build-admin.yml`: Runs the full Django Postgres test suite + Vitest + CSP gate, stamps the Freshorama brand, builds web / Windows NSIS / split Android release APKs (`arm64-v8a`, `armeabi-v7a` <= 50 MiB) / Linux CLI / MCP server / Emacs package, and publishes assets + `SHA256SUMS.txt` to `freshorama/admin-client` Releases.
+- `deploy-website.yml`: Deploys `freshorama/website` (`what`: `site` or `server`). The main site and the backend only take `ai/main`; any other branch goes to the separate preview Worker. Build output is not printed, because these logs are public.
