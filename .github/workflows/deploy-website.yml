@@ -5,6 +5,7 @@
 #   what=edge-secret  one fresh EDGE_SHARED_SECRET on the main Worker and on Railway, so
 #                the backend can tell visitors apart. Once per Cloudflare account, after
 #                its first site deploy. Railway uses it from the next server deploy.
+#   what=check   only says which secrets are missing and whether the keys work.
 # This repository is public, so its logs are too: build output stays in a file and
 # only the outcome is printed. Run the same command on the private repo to debug.
 # Repo secrets: FRESHORAMA_APP_ID, FRESHORAMA_APP_PRIVATE_KEY, CLOUDFLARE_API_TOKEN,
@@ -23,7 +24,7 @@ on:
         description: "What to deploy"
         required: true
         type: choice
-        options: [site, server, edge-secret]
+        options: [site, server, edge-secret, check]
 
 permissions: {}
 
@@ -55,6 +56,18 @@ jobs:
           fi
           [ "$WHAT" = site ] || [ -n "$RAILWAY" ] || missing="$missing RAILWAY_TOKEN"
           [ -z "$missing" ] || { echo "::error::missing repo secrets:$missing"; exit 1; }
+      - name: Try the keys without changing anything
+        if: inputs.what == 'check'
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+        run: |
+          ok=$(curl -s -H "Authorization: Bearer $CF_TOKEN" "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT/workers/scripts" | jq -r .success)
+          npm install -g @railway/cli@5.90.8 >/dev/null 2>&1
+          railway status > /dev/null 2>&1 && railway=true || railway=false
+          echo "Cloudflare key works: $ok; Railway key works: $railway"
+          [ "$ok" = true ] && [ "$railway" = true ]
       - name: Mint App token for website
         id: app-token
         uses: actions/create-github-app-token@v1
